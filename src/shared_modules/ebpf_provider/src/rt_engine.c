@@ -54,6 +54,9 @@
 /* Non-zero when the handle filters on file names. Must match bpf/rt_file.bpf.c. */
 #define FILTER_CFG_KEY_NAMES 3
 
+/* Non-zero when this handle asked for RT_EV_OP_DONE records. */
+#define FILTER_CFG_KEY_COMPLETE 4
+
 #define BPF_OBJ_PATH_FALLBACK "rt_file.bpf.o"
 #define LSM_LIST_FILE "/sys/kernel/security/lsm"
 #define KERNEL_BTF_FILE "/sys/kernel/btf/vmlinux"
@@ -414,7 +417,10 @@ static unsigned int type_bit_for_section(const char* sec)
     {
         return RT_FILE_OPEN_BIT;
     }
-    if (strstr(sec, "setattr"))
+    /* notify_change completes the setattr event but does not share a name with
+     * it, so it has to be named here; the unlink and rename return probes are
+     * already caught by the substring tests below. */
+    if (strstr(sec, "setattr") || strcmp(sec, "kretprobe/notify_change") == 0)
     {
         return RT_FILE_ATTR_BIT;
     }
@@ -433,13 +439,20 @@ static unsigned int type_bit_for_section(const char* sec)
  * are selected from their dependants instead. Both record into write_mnt_map:
  * mnt_want_write covers the path-based attribute syscalls, mnt_want_write_file
  * the fd-based ones. */
+/* The return probes. They are the only non-entry programs in the object and
+ * are loaded only for a handle that asked for completions. */
+static int is_completion_section(const char* sec)
+{
+    return sec && strncmp(sec, "kretprobe/", 10) == 0;
+}
+
 static int is_write_mnt_section(const char* sec)
 {
     return sec && (strcmp(sec, "kprobe/mnt_want_write") == 0 || strcmp(sec, "kprobe/mnt_want_write_file") == 0);
 }
 
 static void select_programs(struct bpf_object* obj, unsigned int type_mask, int prefer_lsm, int prefer_dpath,
-                            const struct rt_log_target* log)
+                            int report_completions, const struct rt_log_target* log)
 {
     int need_write_mnt = 0;
     struct bpf_program* prog = NULL;
@@ -459,6 +472,17 @@ static void select_programs(struct bpf_object* obj, unsigned int type_mask, int 
         if (sec && (type_bit_for_section(sec) & type_mask))
         {
             keep = 1;
+
+            /* A return probe serves whichever entry hooks were kept for its
+             * type, in every hook mode, so it is selected by the type bit
+             * alone -- but only when the consumer asked to be told. */
+            if (is_completion_section(sec))
+            {
+                g_libbpf.set_autoload(prog, report_completions);
+                rt_log(log, RT_LOG_DEBUG, "program '%s' (%s): autoload=%s", name ? name : "?", sec,
+                       report_completions ? "true" : "false");
+                continue;
+            }
 
             const int is_lsm = strncmp(sec, "lsm/", 4) == 0;
             const int replaced_kprobe = strcmp(sec, "kprobe/vfs_open") == 0 ||
@@ -556,6 +580,22 @@ static int ringbuf_sample_cb(void* ctx, void* data, size_t size)
     }
 
     const struct rt_file_event_packed* ev = (const struct rt_file_event_packed*)data;
+
+    /* A completion is its own, much smaller record. Expand it into the same
+     * struct the sink already takes: only op_id, ret and event_type mean
+     * anything on one, and the memset leaves every other field zeroed. */
+    if (size >= sizeof(struct rt_op_done) && ev->abi_major == RT_ABI_MAJOR && ev->event_type == RT_EV_OP_DONE)
+    {
+        const struct rt_op_done* done = (const struct rt_op_done*)data;
+
+        memset(&h->decoded, 0, sizeof(h->decoded));
+        h->decoded.abi_major = done->abi_major;
+        h->decoded.event_type = done->event_type;
+        h->decoded.op_id = done->op_id;
+        h->decoded.ret = done->ret;
+        h->current_sink(&h->decoded, h->current_user);
+        return 0;
+    }
 
     /* ABI guard. The BPF object is a separate build artefact from this
      * library, so a stale .bpf.o against a newer contract is a real
@@ -782,7 +822,7 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
         return NULL;
     }
 
-    select_programs(h->obj, filter->type_mask, prefer_lsm, prefer_dpath, &h->log);
+    select_programs(h->obj, filter->type_mask, prefer_lsm, prefer_dpath, filter->report_completions, &h->log);
 
     if (g_libbpf.load(h->obj))
     {
@@ -861,6 +901,25 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
                    "could not apply skip mask 0x%x; every per-event field will be computed. Rebuild "
                    "rt_file.bpf.o to honour it.",
                    filter->skip_mask);
+        }
+    }
+
+    if (filter->report_completions)
+    {
+        const unsigned int key = FILTER_CFG_KEY_COMPLETE;
+        const unsigned int on = 1;
+
+        if (h->filter_cfg_fd < 0 ||
+            g_libbpf.map_update_elem(h->filter_cfg_fd, &key, &on, 0 /* BPF_ANY */) != 0)
+        {
+            /* Refusing the open, not warning: a consumer that asked for
+             * completions holds its events until they arrive. Letting it run
+             * against an object that never sends any would stall every
+             * attribute change, unlink and rename it sees. */
+            rt_log(&h->log, RT_LOG_ERROR,
+                   "could not turn operation completions on. Rebuild rt_file.bpf.o.");
+            abort_open(h);
+            return NULL;
         }
     }
 
