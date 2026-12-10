@@ -111,6 +111,19 @@ struct rt_filter
     const char* const* name_filter;
     const char* const* parent_dir_filter;
 
+    /* In-kernel directory filtering, applied before anything else in the
+     * producer: a NULL-terminated list of absolute directory paths, of which an
+     * event's path must have one as a prefix to be delivered. NULL -- the
+     * zero-initialised default -- delivers every path, which is what every
+     * existing consumer already gets.
+     *
+     * Supplying it here rather than only through rt_set_dir_filter() matters
+     * because rt_open() attaches the programs: a handle that filters only from
+     * the first setter call takes every event on the host until that call
+     * lands. See rt_set_dir_filter() for the matching rules and for changing
+     * the set on a live handle. */
+    const char* const* dir_filter;
+
     /* Ask for RT_EV_OP_DONE records. Zero -- the zero-initialised default --
      * keeps the behaviour every existing consumer has.
      *
@@ -192,6 +205,30 @@ int rt_poll(rt_handle_t handle, rt_sink_fn sink, void* user, int timeout_ms);
  * bpf_link, so the programs are actually detached rather than left attached
  * for the life of the process. Safe to call with handle == NULL. */
 void rt_close(rt_handle_t handle);
+
+/* Replaces the set of directories this handle reports events for.
+ *
+ * `paths` is a NULL-terminated array of absolute directory paths; an event is
+ * delivered only when its path starts with one of them. Passing an array whose
+ * first element is NULL turns the filter ON with nothing in it, which drops
+ * everything -- that is deliberately different from never calling this at all,
+ * which is the default and filters nothing. Passing paths == NULL turns the
+ * filter off again.
+ *
+ * Unlike name_filter, this can be called on a live handle and as often as the
+ * consumer's configuration changes; only the difference from the previous call
+ * is written to the kernel. Safe to call from a thread other than the one
+ * inside rt_poll(), but not from two threads at once on the same handle.
+ *
+ * A path longer than RT_DIR_FILTER_LEN - 1 bytes is matched on its first
+ * RT_DIR_FILTER_LEN - 1 bytes, so the filter can let through a sibling that
+ * shares that prefix. It is an optimisation that keeps unwanted events out of
+ * the ring, not an authority on what the consumer reports.
+ *
+ * Returns 0 when the kernel holds exactly the requested set, -1 otherwise --
+ * including when only some of it fit, in which case the paths that did are
+ * still applied and the next call retries the rest. */
+int rt_set_dir_filter(rt_handle_t handle, const char* const* paths);
 
 /* Adds a cgroup to the in-kernel allowlist, so its events are submitted while
  * the handle is in RT_CGROUP_MODE_ALLOWLIST. Idempotent. Safe to call at any
