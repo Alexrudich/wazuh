@@ -357,6 +357,11 @@ struct rt_engine_handle
      * cannot flood the log. */
     unsigned long long rejected;
     int rejected_reported;
+
+    /* Where each packed ring record is decoded before the sink sees it. One
+     * per handle rather than one per callback: it is 12 KiB, and the ring
+     * buffer callback is only ever entered from the thread inside rt_poll(). */
+    struct rt_file_event decoded;
 };
 
 /* Detach every attached program. Ordered before the ring buffer is freed so
@@ -494,6 +499,54 @@ static void select_programs(struct bpf_object* obj, unsigned int type_mask, int 
     }
 }
 
+/* Expands a packed ring record into the fixed struct the consumer's sink takes.
+ *
+ * Everything here is bounded by `size`, the length the kernel actually wrote:
+ * the three paths are variable-length, so a truncated or unterminated record
+ * must be refused rather than walked off the end of. Returns 0 on success. */
+static int decode_packed(const struct rt_file_event_packed* in, size_t size, struct rt_file_event* out)
+{
+    if (size < RT_PACKED_MIN_SIZE || size > sizeof(*in))
+    {
+        return -1;
+    }
+
+    memset(out, 0, sizeof(*out));
+#define RT_FILE_EVENT_COPY_SCALAR(type, name) out->name = in->name;
+    RT_FILE_EVENT_SCALARS(RT_FILE_EVENT_COPY_SCALAR)
+#undef RT_FILE_EVENT_COPY_SCALAR
+
+    memcpy(out->comm, in->comm, RT_COMM_MAX);
+    out->comm[RT_COMM_MAX - 1] = '\0';
+    memcpy(out->parent_comm, in->parent_comm, RT_COMM_MAX);
+    out->parent_comm[RT_COMM_MAX - 1] = '\0';
+
+    char* const dst[3] = {out->filename, out->cwd, out->parent_cwd};
+    const size_t avail = size - RT_PACKED_HEAD_SIZE;
+    size_t off = 0;
+
+    for (int i = 0; i < 3; ++i)
+    {
+        if (off >= avail)
+        {
+            return -1;
+        }
+
+        const size_t len = strnlen(in->paths + off, avail - off);
+        if (len == avail - off || len >= RT_PATH_MAX)
+        {
+            /* Ran to the end of the record without a NUL, or longer than the
+             * field it has to land in. */
+            return -1;
+        }
+
+        memcpy(dst[i], in->paths + off, len + 1);
+        off += len + 1;
+    }
+
+    return 0;
+}
+
 static int ringbuf_sample_cb(void* ctx, void* data, size_t size)
 {
     struct rt_engine_handle* h = (struct rt_engine_handle*)ctx;
@@ -502,7 +555,7 @@ static int ringbuf_sample_cb(void* ctx, void* data, size_t size)
         return 0;
     }
 
-    const struct rt_file_event* ev = (const struct rt_file_event*)data;
+    const struct rt_file_event_packed* ev = (const struct rt_file_event_packed*)data;
 
     /* ABI guard. The BPF object is a separate build artefact from this
      * library, so a stale .bpf.o against a newer contract is a real
@@ -511,16 +564,17 @@ static int ringbuf_sample_cb(void* ctx, void* data, size_t size)
      * arbitrary. Two independent checks:
      *
      *   abi_major   the object stamps its own RT_ABI_MAJOR into every event;
-     *               a difference means fields moved or changed size.
-     *   size        per ADR-003 a MINOR bump appends fields, so an object
-     *               built against an older MINOR emits a SHORTER record than
-     *               this build's struct — reading our tail fields would run
-     *               off the end of the record. The reverse (a newer object,
-     *               longer record) is fine and is what "old consumers ignore
-     *               the tail" means.
+     *               a difference means the record's shape changed.
+     *   decode      the record is variable-length, so its own length is the
+     *               only bound on the three paths inside it. A record that is
+     *               too short to hold the head, or whose paths are truncated
+     *               or unterminated, is refused rather than walked past.
+     *
+     * abi_major is read only once the record is known to be long enough to
+     * contain it; a shorter sample cannot be trusted that far.
      *
      * Rejected records are dropped rather than passed on, and reported once. */
-    if (ev->abi_major != RT_ABI_MAJOR || size < sizeof(struct rt_file_event))
+    if (size < sizeof(ev->abi_major) || ev->abi_major != RT_ABI_MAJOR || decode_packed(ev, size, &h->decoded) != 0)
     {
         ++h->rejected;
         if (!h->rejected_reported)
@@ -528,14 +582,15 @@ static int ringbuf_sample_cb(void* ctx, void* data, size_t size)
             h->rejected_reported = 1;
             rt_log(&h->log, RT_LOG_ERROR,
                    "rejecting events from an incompatible BPF object: got abi_major=%u record=%zu bytes, "
-                   "this build expects abi_major=%d record>=%zu bytes. Rebuild rt_file.bpf.o. "
+                   "this build expects abi_major=%d record %zu..%zu bytes. Rebuild rt_file.bpf.o. "
                    "Further occurrences will not be logged.",
-                   (unsigned)ev->abi_major, size, RT_ABI_MAJOR, sizeof(struct rt_file_event));
+                   size >= sizeof(ev->abi_major) ? (unsigned)ev->abi_major : 0u, size, RT_ABI_MAJOR,
+                   (size_t)RT_PACKED_MIN_SIZE, sizeof(*ev));
         }
         return 0;
     }
 
-    h->current_sink(ev, h->current_user);
+    h->current_sink(&h->decoded, h->current_user);
     return 0;
 }
 
