@@ -3,6 +3,12 @@ All notable changes to this project will be documented in this file.
 
 ## [v4.14.14]
 
+### Manager
+
+#### Fixed
+
+- Fixed `wazuh-analysisd` parsing the alert agent IP from event locations that do not follow the `(name) ip->location` format. ([#42680](https://github.com/wazuh/wazuh/pull/42680))
+
 ## [v4.14.13]
 
 ### Manager
