@@ -19,12 +19,14 @@
 #include "rocksDBOptions.hpp"
 #include "rocksDBSharedBuffers.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <memory>
 #include <random>
 #include <rocksdb/db.h>
 #include <rocksdb/filter_policy.h>
+#include <rocksdb/listener.h>
 #include <rocksdb/table.h>
 #include <rocksdb/utilities/transaction.h>
 #include <rocksdb/utilities/transaction_db.h>
@@ -74,6 +76,52 @@ namespace Utils
         std::uniform_int_distribution<std::chrono::milliseconds::rep> distribution {delay.count() / 2, delay.count()};
         return std::chrono::milliseconds {distribution(generator)};
     }
+
+    /**
+     * @brief Keeps a compaction that fails while TRocksDBWrapper::recompress() runs from leaving the database
+     *        read-only.
+     *
+     * RocksDB refuses every write after a compaction fails, until the database is opened again. The rewrite of
+     * recompress() is optional and a failed one changes nothing, so its error is only returned to the caller.
+     * This covers the errors of the compaction itself, such as a corrupt block or an I/O error on the files it
+     * reads and writes. A failure to write the MANIFEST or to flush a memtable stops the writes as it always does.
+     */
+    class RocksDBRecompressErrors final : public rocksdb::EventListener
+    {
+    public:
+        /// Marks recompress() as running for as long as it lives.
+        class Scope final
+        {
+        public:
+            explicit Scope(RocksDBRecompressErrors& errors)
+                : m_errors {errors}
+            {
+                m_errors.m_running.store(true);
+            }
+
+            ~Scope()
+            {
+                m_errors.m_running.store(false);
+            }
+
+            Scope(const Scope&) = delete;
+            Scope& operator=(const Scope&) = delete;
+
+        private:
+            RocksDBRecompressErrors& m_errors;
+        };
+
+        void OnBackgroundError(const rocksdb::BackgroundErrorReason reason, rocksdb::Status* error) override
+        {
+            if (m_running.load() && reason == rocksdb::BackgroundErrorReason::kCompaction)
+            {
+                *error = rocksdb::Status::OK();
+            }
+        }
+
+    private:
+        std::atomic<bool> m_running {false};
+    };
 
     class RocksDBTransaction;
     class IRocksDBWrapper
@@ -159,6 +207,7 @@ namespace Utils
             }
 
             rocksdb::Options options = RocksDBOptions::buildDBOptions(m_writeManager, m_readCache);
+            options.listeners.push_back(m_recompressErrors);
             rocksdb::ColumnFamilyOptions columnFamilyOptions =
                 RocksDBOptions::buildColumnFamilyOptions(m_readCache, m_compression);
 
@@ -542,6 +591,69 @@ namespace Utils
         }
 
         /**
+         * @brief Returns the size of the SST files that were not written with the compression of this handle.
+         * @return uint64_t Bytes of their data blocks. Zero for a handle opened without compression.
+         * @throws std::runtime_error when RocksDB cannot read the properties of the files.
+         */
+        uint64_t sizeWithOtherCompression() const
+        {
+            uint64_t size {0};
+            for (const auto& column : m_columnsInstances)
+            {
+                size += sizeWithOtherCompression(column.handle());
+            }
+            return size;
+        }
+
+        /**
+         * @brief Rewrites, with the compression of this handle, the columns that hold SST files written without it.
+         * A handle opened without compression rewrites nothing.
+         * @param canceled Optional flag that stops the work when set.
+         * @return false when it was stopped through @p canceled.
+         * @throws std::runtime_error with the first error of a compaction, once the other columns are rewritten,
+         * or at once when the properties of the files of a column cannot be read. The files that were not
+         * rewritten stay as they were. See RocksDBRecompressErrors for what the database does after the error.
+         */
+        bool recompress(std::atomic<bool>* canceled = nullptr)
+        {
+            const RocksDBRecompressErrors::Scope ignoreErrors {*m_recompressErrors};
+
+            rocksdb::CompactRangeOptions options;
+            // Rewrites every file of the last level. kForceOptimized is not enough: in RocksDB 8.3.2 it leaves
+            // untouched the old files that sort after a file the same compaction wrote.
+            options.bottommost_level_compaction = rocksdb::BottommostLevelCompaction::kForce;
+            options.canceled = canceled;
+            // An exclusive compaction first waits for every running one to end, and that wait does not see the
+            // cancel flag.
+            options.exclusive_manual_compaction = false;
+
+            std::string failure;
+            for (const auto& column : m_columnsInstances)
+            {
+                if (sizeWithOtherCompression(column.handle()) == 0)
+                {
+                    continue;
+                }
+
+                const auto status {m_db->CompactRange(options, column.handle(), nullptr, nullptr)};
+                if (status.IsIncomplete() || (canceled && canceled->load()))
+                {
+                    return false;
+                }
+                if (!status.ok() && failure.empty())
+                {
+                    failure = "Failed to compact column '" + column.handle()->GetName() + "': " + status.ToString();
+                }
+            }
+
+            if (!failure.empty())
+            {
+                throw std::runtime_error(failure);
+            }
+            return true;
+        }
+
+        /**
          * @brief Initialize transaction.
          * @return RocksDBTransaction Transaction object.
          */
@@ -838,6 +950,40 @@ namespace Utils
         std::shared_ptr<rocksdb::Cache> m_readCache;                 ///< Cache for read operations.
         std::shared_ptr<rocksdb::WriteBufferManager> m_writeManager; ///< Write buffer manager.
         LogFn m_logFn;
+
+        /// Suppresses the background errors of recompress().
+        const std::shared_ptr<RocksDBRecompressErrors> m_recompressErrors {std::make_shared<RocksDBRecompressErrors>()};
+
+        /**
+         * @brief Returns the size of the SST files of a column that were not written with the compression of this
+         * handle.
+         * @param column Column family to inspect.
+         * @return uint64_t Bytes of their data blocks. Zero for a handle opened without compression.
+         */
+        uint64_t sizeWithOtherCompression(rocksdb::ColumnFamilyHandle* column) const
+        {
+            if (m_compression == RocksDBCompression::NONE)
+            {
+                return 0;
+            }
+
+            rocksdb::TablePropertiesCollection tables;
+            if (const auto status {m_db->GetPropertiesOfAllTables(column, &tables)}; !status.ok())
+            {
+                throw std::runtime_error("Failed to read the table properties of column '" + column->GetName() +
+                                         "': " + status.ToString());
+            }
+
+            uint64_t size {0};
+            for (const auto& [file, properties] : tables)
+            {
+                if (properties->compression_name != RocksDBOptions::tableCompressionName(m_compression))
+                {
+                    size += properties->data_size;
+                }
+            }
+            return size;
+        }
 
         /**
          * @brief Whether an open status means another handle or process holds the database lock.

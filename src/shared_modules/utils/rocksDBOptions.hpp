@@ -98,6 +98,17 @@ namespace Utils
         }
 
         /**
+         * @brief Returns the compression name RocksDB records in the properties of an SST file written with
+         * @p compression.
+         * @param compression Compression the file was written with.
+         * @return const char* Name stored in rocksdb::TableProperties::compression_name.
+         */
+        static const char* tableCompressionName(const RocksDBCompression compression)
+        {
+            return compression == RocksDBCompression::ZSTD ? "ZSTD" : "NoCompression";
+        }
+
+        /**
          * @brief Sets the compression of the SST files written from now on. NONE leaves the options untouched.
          * @param options Options to update; rocksdb::Options can be passed too.
          * @param compression Compression to apply.
