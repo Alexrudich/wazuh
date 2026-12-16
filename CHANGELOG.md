@@ -3,6 +3,12 @@ All notable changes to this project will be documented in this file.
 
 ## [v4.14.14]
 
+### Manager
+
+#### Fixed
+
+- Fixed `wazuh-remoted` message workers waiting to send `#ping` replies. ([#42682](https://github.com/wazuh/wazuh/pull/42682))
+
 ## [v4.14.13]
 
 ### Manager
